@@ -1,0 +1,153 @@
+# Brings changes and release tags made on 2.x on drupal.org back here once a day.
+# Other branches are not synced.
+#
+# - Fast-forward only, never forced. Diverged branches fail the run and have to
+#   be merged by hand.
+# - Changes to .github/ are never taken over automatically, so drupal.org
+#   commits cannot change what runs here.
+# - Scheduled workflows run from the default branch (2.x) only. GitHub disables
+#   them after 60 days without repository activity, which is why this is a
+#   separate file from drupalorg-push.yml. Enable it again in the Actions tab.
+# - Only X.Y.Z tags on a branch listed in BRANCHES are pulled and existing GitHub
+#   tags are never changed. Packagist publishes a pulled tag as a release.
+# - No third-party actions on purpose.
+#
+# Keep BRANCHES in sync with drupalorg-push.yml.
+name: Pull from drupal.org
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: drupalorg-sync
+  cancel-in-progress: false
+
+jobs:
+  pull:
+    if: github.repository == 'Drupalcz/csgov' && github.ref == 'refs/heads/2.x'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # "GitHub branch:drupal.org branch", separated by spaces.
+      BRANCHES: 2.x:2.x
+      GITHUB_URL: https://github.com/Drupalcz/csgov.git
+      DRUPALORG_URL: https://git.drupalcode.org/project/csgov.git
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Pull from drupal.org
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          git init --quiet --bare "$tmp/repo"
+          cd "$tmp/repo"
+          git fetch --quiet --no-tags "$GITHUB_URL" '+refs/heads/*:refs/github/*'
+          git fetch --quiet --no-tags "$DRUPALORG_URL" '+refs/heads/*:refs/drupalorg/*'
+
+          git fetch --quiet --no-tags "$GITHUB_URL" '+refs/tags/*:refs/ghtags/*'
+          git fetch --quiet --no-tags "$DRUPALORG_URL" '+refs/tags/*:refs/dotags/*'
+
+          # The token goes in through the environment, not the command line.
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          push_to_github() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git push "$GITHUB_URL" "$1"
+          }
+
+          failed=0
+          for pair in $BRANCHES; do
+            target=${pair%%:*}
+            source=${pair##*:}
+            gh_ref="refs/github/$target"
+            do_ref="refs/drupalorg/$source"
+            label="drupal.org $source -> $target"
+
+            if ! git show-ref --verify --quiet "$do_ref"; then
+              echo "::notice::$label: the drupal.org branch does not exist yet."
+              continue
+            fi
+            if ! git show-ref --verify --quiet "$gh_ref"; then
+              echo "::error::$label: the GitHub branch does not exist."
+              failed=1
+              continue
+            fi
+            if [ "$(git rev-parse "$gh_ref")" = "$(git rev-parse "$do_ref")" ]; then
+              echo "$label: up to date."
+              continue
+            fi
+            if git merge-base --is-ancestor "$do_ref" "$gh_ref"; then
+              echo "::warning::$label: drupal.org is behind. Run the push workflow."
+              continue
+            fi
+            if ! git merge-base --is-ancestor "$gh_ref" "$do_ref"; then
+              echo "::error::$label: the branches have diverged. Merge them by hand."
+              failed=1
+              continue
+            fi
+            # Check every commit on the way and the end result. -m and
+            # --full-history make sure that no merge or side branch is skipped.
+            changed=$(git log --full-history --format= --name-only -m "$gh_ref..$do_ref" -- .github)
+            if [ -n "$changed" ] || ! git diff --quiet "$gh_ref" "$do_ref" -- .github; then
+              echo "::error::$label: drupal.org commits change .github/. Review and merge them by hand."
+              failed=1
+              continue
+            fi
+
+            if push_to_github "$do_ref:refs/heads/$target"; then
+              echo "::notice::$label: pulled $(git rev-parse --short "$do_ref")."
+              # The tags below are checked against what is on GitHub now.
+              git update-ref "$gh_ref" "$do_ref"
+            else
+              echo "::error::$label: the push to GitHub failed."
+              failed=1
+            fi
+          done
+
+          for tag in $(git for-each-ref --format='%(refname:lstrip=2)' refs/dotags); do
+            if ! [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              continue
+            fi
+            if ! commit=$(git rev-parse --verify --quiet "refs/dotags/$tag^{commit}"); then
+              echo "::error::Tag $tag: does not point to a commit."
+              failed=1
+              continue
+            fi
+            if git show-ref --verify --quiet "refs/ghtags/$tag"; then
+              if [ "$commit" != "$(git rev-parse --verify --quiet "refs/ghtags/$tag^{commit}")" ]; then
+                echo "::error::Tag $tag: exists on GitHub with a different commit and is not changed."
+                failed=1
+              fi
+              continue
+            fi
+
+            on_branch=0
+            for pair in $BRANCHES; do
+              gh_ref="refs/github/${pair%%:*}"
+              if git show-ref --verify --quiet "$gh_ref" && git merge-base --is-ancestor "$commit" "$gh_ref"; then
+                on_branch=1
+              fi
+            done
+            if [ "$on_branch" = 0 ]; then
+              echo "::notice::Tag $tag: its commit is not on a synced GitHub branch, skipped."
+              continue
+            fi
+
+            if push_to_github "refs/dotags/$tag:refs/tags/$tag"; then
+              echo "::notice::Tag $tag: pulled $(git rev-parse --short "$commit")."
+            else
+              echo "::error::Tag $tag: the push to GitHub failed."
+              failed=1
+            fi
+          done
+          exit "$failed"

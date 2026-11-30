@@ -1,0 +1,27 @@
+# Asks drupalorg-push.yml on 2.x to send a new X.Y.Z release tag to drupal.org.
+#
+# A tag run uses the workflow files of the tagged commit, which can be anything.
+# So this one has no access to the drupal.org key, and the checks and the push
+# happen in the trusted workflow on 2.x.
+#
+# Only 2.x is synced: tags on other branches either start nothing, because this
+# file is not there, or are refused by drupalorg-push.yml.
+name: Send tag to drupal.org
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  actions: write
+
+jobs:
+  request:
+    if: github.repository == 'Drupalcz/csgov' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the push workflow on 2.x
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run drupalorg-push.yml --repo "$GITHUB_REPOSITORY" --ref 2.x --raw-field "tag=$GITHUB_REF_NAME"
