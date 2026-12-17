@@ -1,0 +1,149 @@
+# Pushes 2.x and its release tags to drupal.org. Other branches are not synced.
+#
+# - Fast-forward only, never forced. Diverged branches fail the run and have to
+#   be merged by hand.
+# - With the "tag" input it sends only that tag. drupalorg-tag.yml does this for
+#   new tags. Only X.Y.Z tags on a branch listed in BRANCHES are sent and existing
+#   drupal.org tags are never changed. GitHub starts no run when more than three
+#   tags are pushed at once, run this by hand on 2.x for each tag then.
+# - No third-party actions on purpose.
+#
+# Setup: environment "drupalorg" with secret DRUPALORG_SSH_KEY = private half of a
+# write deploy key of the drupal.org project. Limit the environment to the 2.x
+# branch. Never allow tags there: a tag run uses the workflow of the tagged commit.
+#
+# Keep BRANCHES in sync with drupalorg-pull.yml.
+name: Push to drupal.org
+
+on:
+  push:
+    branches: [2.x]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Send only this X.Y.Z tag. Leave empty to push the branches.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # Each tag has its own group, GitHub would drop a waiting run otherwise.
+  group: drupalorg-sync${{ inputs.tag && format('-{0}', inputs.tag) || '' }}
+  cancel-in-progress: false
+
+jobs:
+  push:
+    if: github.repository == 'Drupalcz/csgov' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: drupalorg
+    env:
+      # "GitHub branch:drupal.org branch", separated by spaces.
+      BRANCHES: 2.x:2.x
+      GITHUB_URL: https://github.com/Drupalcz/csgov.git
+      DRUPALORG_URL: https://git.drupalcode.org/project/csgov.git
+      DRUPALORG_PUSH_URL: git@git.drupal.org:project/csgov.git
+      DRUPALORG_HOST_KEY: git.drupal.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCkFTXM7BUQUHlDkVmQV6qNkIeSIRBTNzlLn+T/APHa
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Push to drupal.org
+        env:
+          SSH_KEY: ${{ secrets.DRUPALORG_SSH_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ]; then
+            echo "::error::Secret DRUPALORG_SSH_KEY is not set in the drupalorg environment."
+            exit 1
+          fi
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          (umask 077; printf '%s\n' "$SSH_KEY" > "$tmp/key")
+          printf '%s\n' "$DRUPALORG_HOST_KEY" > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $tmp/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$tmp/known_hosts -o GlobalKnownHostsFile=/dev/null"
+
+          git init --quiet --bare "$tmp/repo"
+          cd "$tmp/repo"
+          git fetch --quiet --no-tags "$GITHUB_URL" '+refs/heads/*:refs/github/*'
+          git fetch --quiet --no-tags "$DRUPALORG_URL" '+refs/heads/*:refs/drupalorg/*'
+
+          if [ -n "$TAG" ]; then
+            tag=$TAG
+            if ! [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag $tag: not an X.Y.Z release tag."
+              exit 1
+            fi
+            git fetch --quiet --no-tags "$GITHUB_URL" "+refs/tags/$tag:refs/ghtags/$tag"
+            git fetch --quiet --no-tags "$DRUPALORG_URL" '+refs/tags/*:refs/dotags/*'
+            if ! commit=$(git rev-parse --verify --quiet "refs/ghtags/$tag^{commit}"); then
+              echo "::error::Tag $tag: does not point to a commit."
+              exit 1
+            fi
+
+            if git show-ref --verify --quiet "refs/dotags/$tag"; then
+              if [ "$commit" = "$(git rev-parse "refs/dotags/$tag^{commit}")" ]; then
+                echo "Tag $tag: up to date."
+                exit 0
+              fi
+              echo "::error::Tag $tag: exists on drupal.org with a different commit and is not changed."
+              exit 1
+            fi
+
+            on_branch=0
+            for pair in $BRANCHES; do
+              gh_ref="refs/github/${pair%%:*}"
+              if git show-ref --verify --quiet "$gh_ref" && git merge-base --is-ancestor "$commit" "$gh_ref"; then
+                on_branch=1
+              fi
+            done
+            if [ "$on_branch" = 0 ]; then
+              echo "::error::Tag $tag: its commit is not on a synced branch."
+              exit 1
+            fi
+
+            git push "$DRUPALORG_PUSH_URL" "refs/ghtags/$tag:refs/tags/$tag"
+            echo "::notice::Tag $tag: pushed $(git rev-parse --short "$commit")."
+            exit 0
+          fi
+
+          failed=0
+          for pair in $BRANCHES; do
+            source=${pair%%:*}
+            target=${pair##*:}
+            gh_ref="refs/github/$source"
+            do_ref="refs/drupalorg/$target"
+            label="$source -> drupal.org $target"
+
+            if ! git show-ref --verify --quiet "$gh_ref"; then
+              echo "::error::$label: the GitHub branch does not exist."
+              failed=1
+              continue
+            fi
+
+            if git show-ref --verify --quiet "$do_ref"; then
+              if [ "$(git rev-parse "$gh_ref")" = "$(git rev-parse "$do_ref")" ]; then
+                echo "$label: up to date."
+                continue
+              fi
+              if git merge-base --is-ancestor "$gh_ref" "$do_ref"; then
+                echo "::notice::$label: drupal.org is ahead, nothing to push. The pull workflow will bring it here."
+                continue
+              fi
+              if ! git merge-base --is-ancestor "$do_ref" "$gh_ref"; then
+                echo "::error::$label: the branches have diverged. Merge them by hand."
+                failed=1
+                continue
+              fi
+            fi
+
+            if git push "$DRUPALORG_PUSH_URL" "$gh_ref:refs/heads/$target"; then
+              echo "::notice::$label: pushed $(git rev-parse --short "$gh_ref")."
+            else
+              echo "::error::$label: the push failed."
+              failed=1
+            fi
+          done
+          exit "$failed"
