@@ -103,7 +103,7 @@
   "extra": {
     "patches": {
       "drupal/core": {
-        "Add menu_link_content support into views": "https://git.drupalcode.org/project/drupal/-/merge_requests/6932.patch",
+        "Add menu_link_content support into views": "https://git.drupalcode.org/project/drupal/-/commit/3aea6ae45ff41010d45f626329cca7b9341c6f8c.patch",
         "Let the upload document name not be filled automatically": "https://www.drupal.org/files/issues/2021-12-24/3185321-30.patch"
       },
       "drupal/quick_node_clone": {
