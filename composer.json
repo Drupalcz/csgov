@@ -90,7 +90,8 @@
   "extra": {
     "patches": {
       "drupal/core": {
-        "Plugin blocks cannot set their own attributes when put in the layout": "https://git.drupalcode.org/project/drupal/-/merge_requests/1426.patch",
+        "Plugin blocks cannot set their own attributes when put in the layout (1/2)": "https://git.drupalcode.org/project/drupal/-/commit/d079b94e655ec8534eeb8e35b8b816e9b4b1b1f7.patch",
+        "Plugin blocks cannot set their own attributes when put in the layout (2/2)": "https://git.drupalcode.org/project/drupal/-/commit/4d210810f3df6aa0f8d985a1efe5be6124d92deb.patch",
         "Add menu_link_content support into views": "https://www.drupal.org/files/issues/2022-11-21/drupal-2777749-menu_link_content-views-support-23.patch"
       },
       "drupal/facets": {
